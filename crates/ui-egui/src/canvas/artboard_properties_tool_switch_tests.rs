@@ -51,6 +51,7 @@ fn a_spring_loaded_move_over_brush_keeps_the_spring_on_an_edit() {
         up: None,
         used: true,
         released: false,
+        commits_pencil_normal: false,
     });
     let mut h = egui_kittest::Harness::builder()
         .with_size(egui::vec2(410.0, 580.0))
