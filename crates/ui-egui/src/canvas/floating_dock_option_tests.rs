@@ -1,6 +1,7 @@
 //! #26018: Preferences › Workspace › Enable Floating Document Window Docking decides whether a floating document window
-//! dragged onto the main window's tabs docks there, and Ctrl (Cmd on macOS) held in the drag reverses it. Both moves are
-//! driven: the one whose press and release the window sees, and the one the OS runs on its own.
+//! dragged onto the main window's tabs docks there, and Ctrl (Cmd on macOS) held in the drag reverses it. All three moves
+//! are driven: the one whose press and release the window sees, the one the OS runs on its own, and the fallback layer
+//! inside the main window (Wayland, where windows report no desktop positions) (#33223).
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -220,26 +221,28 @@ impl Rig {
 
     /// Whether the main window shows a frame in the theme's accent colour round the document area, tabs included.
     fn marked(&self) -> bool {
-        fn frames(shape: &Shape, out: &mut Vec<egui::epaint::RectShape>) {
-            match shape {
-                Shape::Vec(shapes) => shapes.iter().for_each(|shape| frames(shape, out)),
-                Shape::PaintChunk(shapes) => shapes.iter().for_each(|clipped| frames(&clipped.shape, out)),
-                Shape::Rect(rect) => out.push(rect.clone()),
-                _ => {}
-            }
-        }
-        let app = self.h.state();
-        let accent = crate::theme::Tokens::get(&self.h.ctx).accent;
-        let (tabs, documents) = (app.dock_drop_rect.expect("the tab strip"), app.document_arrange_area.expect("the document area"));
-        let mut rects = Vec::new();
-        self.h.output().shapes.iter().for_each(|clipped| frames(&clipped.shape, &mut rects));
-        rects.iter().any(|rect| {
-            rect.stroke.width > 0.0
-                && rect.stroke.color == accent
-                && rect.rect.expand(0.5).contains_rect(tabs)
-                && rect.rect.expand(0.5).contains_rect(documents)
-        })
+        marked(&self.h)
     }
+}
+
+/// Whether the main window shows a frame in the theme's accent colour round the document area, tabs included.
+fn marked(h: &Harness<'static, App>) -> bool {
+    fn frames(shape: &Shape, out: &mut Vec<egui::epaint::RectShape>) {
+        match shape {
+            Shape::Vec(shapes) => shapes.iter().for_each(|shape| frames(shape, out)),
+            Shape::PaintChunk(shapes) => shapes.iter().for_each(|clipped| frames(&clipped.shape, out)),
+            Shape::Rect(rect) => out.push(rect.clone()),
+            _ => {}
+        }
+    }
+    let app = h.state();
+    let accent = crate::theme::Tokens::get(&h.ctx).accent;
+    let (tabs, documents) = (app.dock_drop_rect.expect("the tab strip"), app.document_arrange_area.expect("the document area"));
+    let mut rects = Vec::new();
+    h.output().shapes.iter().for_each(|clipped| frames(&clipped.shape, &mut rects));
+    rects.iter().any(|rect| {
+        rect.stroke.width > 0.0 && rect.stroke.color == accent && rect.rect.expand(0.5).contains_rect(tabs) && rect.rect.expand(0.5).contains_rect(documents)
+    })
 }
 
 // The OS's answers for the services, whose functions may cross threads and so cannot hold the rig's cells.
@@ -382,4 +385,130 @@ fn a_window_dropped_on_the_tabs_while_a_dialog_is_open_keeps_floating() {
     assert!(rig.floats(), "{how:?}: the window keeps floating");
     assert_eq!(order(&rig), before, "{how:?}: the document order is unchanged");
     assert_eq!(rig.tabs(), ["B", "C"], "{how:?}: no tab was added");
+}
+
+/// A floating window drawn on the main window's fallback layer (no OS viewport of its own), as on native Wayland:
+/// its title row is inside the root window, and dragging it moves the layer with the root's pointer events.
+struct Fallback {
+    h: Harness<'static, App>,
+}
+
+impl Fallback {
+    fn new(docking: bool) -> Self {
+        let h = Harness::builder().with_size(vec2(900.0, 700.0)).with_step_dt(1.0 / 60.0).with_max_steps(64).build_eframe(|cc| {
+            use craft::window::policy::{CaptionFamily, Captions, Decision, Desktop, DesktopKind, Frame};
+            let frame = Frame::Integrated(Captions { family: CaptionFamily::Windows, layout: craft::window::Layout::default() });
+            let desktop = Desktop { kind: DesktopKind::Tiling, ssd: Some(true), gtk_theme: None, icon_theme: None };
+            PhotocraftApp::setup_window(&cc.egui_ctx, crate::theme::AppTheme::pro(), Decision { frame, overridden: None, desktop }, None);
+            cc.egui_ctx.set_embed_viewports(true);
+            let mut app = PhotocraftApp::with_context(cc.egui_ctx.clone(), photocraft_engine::Session::new(), crate::Services::default());
+            crate::panel_docking::probe::only_documents(&mut app);
+            app.background_jobs = false;
+            for name in ["Floating", "B", "C"] {
+                app.run("file.new", json!({"width": 200, "height": 150, "name": name})).unwrap();
+            }
+            app.run("prefs.set", json!({"path": "workspace.enableFloatingDocumentWindowDocking", "value": docking})).unwrap();
+            app.sync_views();
+            let first = app.session.documents()[0].doc.id;
+            assert!(app.ui.document_windows.float(&ViewKey::first(first), opens_at()).is_some(), "the document floats");
+            app
+        });
+        let mut rig = Self { h };
+        rig.steps(5);
+        rig
+    }
+
+    fn steps(&mut self, n: usize) {
+        for _ in 0..n {
+            self.h.step();
+        }
+    }
+
+    fn event(&mut self, event: Event) {
+        self.h.input_mut().events.push(event);
+        self.h.step();
+    }
+
+    fn press(&mut self, at: Pos2, modifiers: Modifiers) {
+        self.event(Event::PointerMoved(at));
+        self.event(Event::PointerButton { pos: at, button: PointerButton::Primary, pressed: true, modifiers });
+    }
+
+    fn release(&mut self, at: Pos2, modifiers: Modifiers) {
+        self.event(Event::PointerMoved(at));
+        self.event(Event::PointerButton { pos: at, button: PointerButton::Primary, pressed: false, modifiers });
+    }
+
+    fn floats(&self) -> bool {
+        !self.h.state().ui.document_windows.floating.is_empty()
+    }
+
+    fn tabs(&self) -> Vec<String> {
+        let app = self.h.state();
+        crate::canvas::tabs::docked_view_keys(app).into_iter().map(|(i, _)| app.session.documents()[i].doc.name.clone()).collect()
+    }
+}
+
+/// #33223: a window drawn inside the main window (native Wayland) docks when its header is dragged onto the tabs, shows
+/// the dock frame while held there, and a click that moves nothing docks nothing.
+#[test]
+fn an_inline_floating_window_dragged_onto_the_tabs_docks() {
+    let mut rig = Fallback::new(true);
+    assert_eq!(rig.tabs(), ["B", "C"]);
+    let rect = rig.h.state().ui.document_windows.floating[0].1;
+    let start = rect.min + vec2(60.0, 12.0);
+    let target = rig.h.state().dock_drop_rect.expect("the tab strip shows").center();
+    rig.press(start, Modifiers::NONE);
+    rig.release(start, Modifiers::NONE);
+    rig.steps(2);
+    assert!(rig.floats(), "a click on the header docks nothing");
+    rig.press(start, Modifiers::NONE);
+    rig.event(Event::PointerMoved(target));
+    assert!(marked(&rig.h), "the dock frame shows while the moved window is over the tabs");
+    rig.release(target, Modifiers::NONE);
+    rig.steps(3);
+    assert!(!rig.floats(), "dropped on the tabs it docks");
+    assert_eq!(rig.tabs(), ["B", "C", "Floating"], "it docks as the last tab");
+    assert_eq!(rig.h.state().session.active().map(|st| st.doc.name.clone()).as_deref(), Some("Floating"), "its document is active");
+}
+
+/// #33223: Ctrl (Cmd on macOS) held in an inline drag reverses docking, as with the other moves; pressing or
+/// letting go over the tabs changes the frame at once.
+#[test]
+fn ctrl_reverses_inline_docking() {
+    let mut rig = Fallback::new(true);
+    let rect = rig.h.state().ui.document_windows.floating[0].1;
+    let start = rect.min + vec2(60.0, 12.0);
+    let target = rig.h.state().dock_drop_rect.expect("the tab strip shows").center();
+    rig.press(start, Modifiers::NONE);
+    rig.event(Event::PointerMoved(target));
+    assert!(marked(&rig.h), "the dock frame shows over the tabs without Ctrl");
+    rig.event(Event::ModifiersChanged(Modifiers::COMMAND));
+    assert!(!marked(&rig.h), "Ctrl over the tabs removes the dock frame");
+    rig.event(Event::ModifiersChanged(Modifiers::NONE));
+    assert!(marked(&rig.h), "letting go of Ctrl brings the dock frame back");
+    rig.event(Event::ModifiersChanged(Modifiers::COMMAND));
+    assert!(!marked(&rig.h), "Ctrl held while over the tabs removes it again");
+    rig.release(target, Modifiers::COMMAND);
+    rig.steps(3);
+    assert!(rig.floats(), "let go with Ctrl it stays floating");
+    assert_eq!(rig.tabs(), ["B", "C"]);
+}
+
+/// #33223: a window drawn inside the main window resizes from a corner of its frame just outside the inset body,
+/// keeping its opposite corner in place.
+#[test]
+fn an_inline_floating_window_resizes_from_its_corner_margin() {
+    let mut rig = Fallback::new(true);
+    let before = rig.h.state().ui.document_windows.floating[0].1;
+    let start = before.max - vec2(3.0, 3.0);
+    let end = start + vec2(40.0, 30.0);
+    rig.press(start, Modifiers::NONE);
+    rig.event(Event::PointerMoved(end));
+    rig.release(end, Modifiers::NONE);
+    rig.steps(3);
+    let after = rig.h.state().ui.document_windows.floating[0].1;
+    assert_eq!(after.min, before.min, "the opposite corner stays in place");
+    assert!(after.width() > before.width() + 30.0, "dragging the right edge grew the window: {before:?} -> {after:?}");
+    assert!(after.height() > before.height() + 20.0, "dragging the bottom edge grew the window: {before:?} -> {after:?}");
 }

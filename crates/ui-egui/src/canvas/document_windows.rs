@@ -1006,7 +1006,12 @@ pub fn extra_windows(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
         // is active again.
         // The OS title (taskbar, window switcher, screen readers) is the text the window's title bar shows (#24803).
         let title = bar_title.shown(&Env::of(ui).words::<ShellWords>());
-        let window = DocumentWindow::new(title).id(window_id(id)).first_placed(rect).level(WindowLevel::Palette);
+        let window = DocumentWindow::new(title)
+            .id(window_id(id))
+            .first_placed(rect)
+            .level(WindowLevel::Palette)
+            .large_tabs(crate::prefs_ui::large_tabs(app))
+            .framed_body(true);
         // This window's input hook runs as it is shown, with the edit and dialog state this pass has left so far (#28596).
         crate::type_tool::note_text_edit_open(app, ui.ctx());
         let inner = window.overlay(|o| o.size_limits(SizeLimits::at_least(MIN_SIZE))).show(ui, |ui, cx| {
@@ -1195,8 +1200,10 @@ pub fn extra_windows(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
             ui.ctx().data_mut(|d| d.remove::<Option<f32>>(keep_size_key(id)));
         }
         let os_drag = os_move_over_main(app, ui.ctx(), id, output.response.id, bar_rect, dock_target).map(|drag| (drag, command_held(app, ui.ctx())));
+        let inline_drag =
+            dragged_inline_over_main(ui, id, output.response.id, output.response.rect, dock_target).map(|drag| (drag, ui.input(|i| i.modifiers.command)));
         let docking: Vec<TabsDrag> =
-            [title_drag, os_drag].into_iter().flatten().filter(|(_, command)| drags_dock(app, *command)).map(|(drag, _)| drag).collect();
+            [title_drag, os_drag, inline_drag].into_iter().flatten().filter(|(_, command)| drags_dock(app, *command)).map(|(drag, _)| drag).collect();
         would_dock |= docking.contains(&TabsDrag::Held);
         if docking.contains(&TabsDrag::Dropped) {
             docked.push((id, key));
@@ -1213,7 +1220,9 @@ pub fn extra_windows(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
             // By key: a later window's close in this pass may shift the document's index.
             minimized_active = Some((id, key));
         }
-        sync_inline_floating_rect(app, ui.ctx(), id, output.response.id, output.response.rect);
+        // `placed` reports the rect the user's move or resize took the layer to this pass; the layer's own laid-out rect
+        // still has the caller's previous rect until the next pass (#33223: resizing works through this report).
+        sync_inline_floating_rect(app, ui.ctx(), id, output.response.id, output.placed.unwrap_or(output.response.rect));
         fit_tab_row(app, ui.ctx(), id, row_height);
         if output.close_requested.is_some() {
             if views_of(app, key.doc).len() > 1 {
@@ -1590,6 +1599,47 @@ fn os_move_over_main(
     // The pointer is in the main window's points; the release on the bar is where the move held the window.
     let on_bar = bar.translate(facts.inner.min.to_vec2()).expand(2.0).contains(main.inner.min + pointer.to_vec2());
     (on_bar && target.contains(pointer)).then_some(if down { TabsDrag::Held } else { TabsDrag::Dropped })
+}
+
+/// Whether a drag of the floating window `window` drawn on the main window's fallback layer (no OS window of its own:
+/// the window `container` has no viewport) is over `target`, the main window's tab strip, and whether it ends there
+/// this pass. Wayland reports no window positions, and a window held inside the main window moves with the root
+/// window's pointer events: the layer's rect moving while the primary button is down says the user is moving the window
+/// (the container's header is its only move band), and `rect` and `target` share the root window's coordinates
+/// (#33223). A click that moves nothing docks nothing. `Held` while the moved window stays over the strip.
+fn dragged_inline_over_main(ui: &egui::Ui, window: u64, container: egui::Id, rect: Rect, target: Option<Rect>) -> Option<TabsDrag> {
+    let ctx = ui.ctx();
+    if WindowHost::of(ctx).viewport_of(container).is_some() {
+        return None;
+    }
+    let last_key = egui::Id::unique(("floating document inline rect", window));
+    let drag_key = egui::Id::unique(("floating document inline drag", window));
+    let previous = ctx.data(|d| d.get_temp::<Rect>(last_key));
+    ctx.data_mut(|d| d.insert_temp(last_key, rect));
+    // A resize changes the size, not the move band's drag.
+    let moved = previous.is_some_and(|before| (before.min - rect.min).length() > 0.5 && (before.size() - rect.size()).length() < 0.5);
+    let (down, released, pos) = ui.input(|i| (i.pointer.primary_down(), i.pointer.primary_released(), i.pointer.interact_pos()));
+    let was_dragging = ctx.data(|d| d.get_temp::<bool>(drag_key).unwrap_or(false));
+    let dragging = was_dragging || (moved && (down || released));
+    if dragging && down {
+        ctx.data_mut(|d| d.insert_temp(drag_key, true));
+    } else if !down {
+        ctx.data_mut(|d| d.remove::<bool>(drag_key));
+    }
+    if !dragging {
+        return None;
+    }
+    let over = target?.contains(pos?);
+    if !over {
+        return None;
+    }
+    if down {
+        Some(TabsDrag::Held)
+    } else if released {
+        Some(TabsDrag::Dropped)
+    } else {
+        None
+    }
 }
 
 /// Whether a move of the floating window `window` by its title bar (`bar`, in the window's points) has the pointer over
