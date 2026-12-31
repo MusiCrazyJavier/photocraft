@@ -11,6 +11,7 @@ use craft::ui::dialog::{Alert, DialogId, DialogResult, DialogStack, HostedAlert,
 use craft::ui::runtime::drag::OsFile;
 use craft::ui::runtime::windows::{WindowAction, WindowHost};
 use photocraft_doc::DocId;
+use photocraft_engine::EngineError;
 use photocraft_engine::file_cmds::{is_template, untitled_name};
 
 /// A request from the operating system, delivered by the platform shell through
@@ -254,6 +255,30 @@ pub fn display_name(path: &str) -> String {
     std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().to_string()).filter(|n| !n.is_empty()).unwrap_or_else(|| path.to_string())
 }
 
+/// Whether the footage's type is unknown. A file named `.gif` goes to the GIF reader for its name
+/// alone, which then says that the header is missing.
+fn unrecognized_footage_reason(reason: &str) -> bool {
+    unrecognized_open_reason(reason) || reason.ends_with("malformed GIF header")
+}
+
+/// Why the footage at `path` could not be read, without the path. `None` when the command failed
+/// for another reason, such as a document that takes no video layer.
+fn footage_read_reason(path: &str, error: &EngineError) -> Option<String> {
+    if let EngineError::BadParams { msg, .. } = error {
+        return Some(msg.clone());
+    }
+    let text = error.to_string();
+    if !text.contains(path) {
+        return None;
+    }
+    let quoted = format!("`{path}`");
+    let reason = text.strip_prefix("read ").unwrap_or(&text);
+    let reason = reason.strip_prefix(&quoted).or_else(|| reason.strip_prefix(path)).unwrap_or(reason);
+    let reason = reason.trim_start_matches([':', ' ']);
+    // A memory refusal names the file inside its sentence.
+    Some(reason.replace(&format!("“{path}”"), "the file"))
+}
+
 // Named PSD/PSB/templates deliberately keep the PSD parser's errors for direct callers. Only
 // its missing file-header signature means unrecognized content; damaged internal signatures
 // (8BIM, etc.) and a recognized 8BPS file's other parse errors must retain their reasons.
@@ -388,6 +413,19 @@ impl PhotocraftApp {
     /// and order survive an inline memory/profile prompt and the document's final placement.
     #[cfg(not(target_arch = "wasm32"))]
     fn open_path_placed(&mut self, path: &str, slot: Option<usize>, order: Option<crate::jobs_ui::OpenOrder>) -> Result<Vec<String>, String> {
+        self.open_path_guessed(path, slot, order, None)
+    }
+
+    /// [`Self::open_path_placed`] for a queued open: `guess` is the answer already asked for its file
+    /// ([`crate::jobs_ui::PendingOpen::may_be_raw`]), kept by the open so the file isn't read again.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn open_path_guessed(
+        &mut self,
+        path: &str,
+        slot: Option<usize>,
+        order: Option<crate::jobs_ui::OpenOrder>,
+        guess: Option<crate::jobs_ui::RawGuess>,
+    ) -> Result<Vec<String>, String> {
         if self.show_if_open(path) {
             return Ok(Vec::new());
         }
@@ -403,13 +441,14 @@ impl PhotocraftApp {
             return result.map(|()| Vec::new());
         }
         if self.background_jobs && !crate::preset_files_ui::PRESET_EXTS.contains(&ext.as_str()) {
-            crate::jobs_ui::start_open(
+            crate::jobs_ui::start_open_guessed(
                 self,
                 &display_name(path),
                 Some(path.to_string()),
                 photocraft_engine::jobs::OpenSource::Path(path.to_string()),
                 slot,
                 order,
+                guess,
             )?;
             return Ok(Vec::new());
         }
@@ -465,7 +504,11 @@ impl PhotocraftApp {
                 // At the background job limit the file waits its turn instead of failing: queued
                 // batch opens start as running jobs end (#23908).
                 Err(e) if crate::jobs_ui::is_job_limit_error(&e) => {
-                    self.jobs.pending_opens.push_back(crate::jobs_ui::PendingOpen { path: abs.clone(), order: Some(order) });
+                    self.jobs.pending_opens.push_back(crate::jobs_ui::PendingOpen {
+                        path: abs.clone(),
+                        order: Some(order),
+                        may_be_raw: crate::jobs_ui::RawGuess::of_queued_path(abs),
+                    });
                 }
                 Err(e) => self.open_failed_in_batch(abs, &e, Some(order)),
             }
@@ -548,6 +591,21 @@ impl PhotocraftApp {
         }
     }
 
+    /// Show a file that Layer ▸ Video Layers ▸ New Video Layer from File… could not read in an OK
+    /// alert, and return the alert's text. An error that is not about the file is returned unchanged.
+    pub(crate) fn footage_read_failed(&mut self, path: &str, error: &EngineError) -> String {
+        let Some(reason) = footage_read_reason(path, error) else { return error.to_string() };
+        let name = display_name(path);
+        let message = if unrecognized_footage_reason(&reason) {
+            crate::i18n::fmt(tl!("PhotoCraft cannot read \"{name}\" as footage."), &[("name", &name)])
+        } else {
+            let template = "PhotoCraft cannot read \"{name}\" as footage: {error}";
+            crate::i18n::fmt(tl!(template), &[("name", &name), ("error", &reason)])
+        };
+        self.show_open_failure_alerts(vec![message.clone()]);
+        message
+    }
+
     /// Show failed opens in one OK alert, one line per file (#23908).
     pub(crate) fn show_open_failure_alerts(&mut self, failures: Vec<String>) {
         if failures.is_empty() {
@@ -563,8 +621,8 @@ impl PhotocraftApp {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn drain_pending_opens(&mut self) {
         while let Some(next) = self.jobs.pending_opens.front() {
-            let (path, order) = (next.path.clone(), next.order);
-            match self.open_path_placed(&path, None, order) {
+            let (path, order, guess) = (next.path.clone(), next.order, next.may_be_raw.clone());
+            match self.open_path_guessed(&path, None, order, Some(guess)) {
                 Ok(_) => {
                     self.jobs.pending_opens.pop_front();
                     // An open that finished without a job leaves no later event to end the batch.
@@ -732,11 +790,15 @@ impl PhotocraftApp {
         self.session.active().is_some_and(|st| photocraft_engine::file_cmds::place_refusal(&st.doc).is_some())
     }
 
-    /// When the active document takes no placed files (#19764), says why in an OK alert and
+    /// When the active document takes no placed files (#19764, #30967), says why in an OK alert and
     /// returns that message.
     pub(crate) fn refuse_place(&mut self) -> Option<String> {
-        self.session.active().and_then(|st| photocraft_engine::file_cmds::place_refusal(&st.doc))?;
-        let why = tl!("Placing is not available for Indexed Color documents.");
+        let (mode, reason) = self.session.active().and_then(|st| photocraft_engine::file_cmds::place_refusal(&st.doc).map(|r| (st.doc.mode, r)))?;
+        let why = match mode {
+            photocraft_color::ColorMode::Indexed => tl!("Placing is not available for Indexed Color documents."),
+            photocraft_color::ColorMode::Bitmap => tl!("Placing is not available for Bitmap documents."),
+            _ => crate::i18n::t(reason),
+        };
         crate::dialogs::alerts::alert(self, why);
         Some(why.to_owned())
     }
