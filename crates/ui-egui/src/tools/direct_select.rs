@@ -129,6 +129,10 @@ pub struct DirectSelection {
     /// The path the primary press still down landed on, until a drag begins: its release is a click on that path (#33489).
     #[serde(skip)]
     pub(crate) pressed: Option<PathRef>,
+    /// The overlay that took the Curvature Pen's press on an anchor of a finished path, until it drags or is released:
+    /// a click there is a History step of its own (#12752). Tiled panes each run one, and all see the release.
+    #[serde(skip)]
+    pub(crate) pressed_anchor: Option<egui::Id>,
     #[serde(skip)]
     pub(crate) owner: Option<Owner>,
     /// The saved path whose anchors the first Escape hid (#13072): the next Escape deactivates it,
@@ -919,6 +923,9 @@ mod live_shape_warning_tests;
 
 #[cfg(test)]
 mod history_names_tests;
+
+#[cfg(test)]
+mod constrain_segment_tests;
 
 #[cfg(test)]
 mod options_bar_tests;

@@ -1257,9 +1257,10 @@ fn canvas_size(s: &mut Session, p: &Value) -> Result<Value> {
         // A shrink or no-op resize must not silently convert the Background.
         if ext[3] == 0.0
             && (nw > ow as u32 || nh > oh as u32)
-            && let Some(bg) = doc.background_mut()
+            && let Some(id) = doc.background().map(|l| l.id)
         {
-            crate::extra_cmds::unlock_background(bg);
+            // As the other conversions of the Background: a transparent Index layer loses its nesting lock too.
+            crate::extra_cmds::background_to_layer(doc, id);
         }
         // The locked Background layer is extended with the extension colour.
         if ext[3] > 0.0
@@ -1294,9 +1295,9 @@ pub(crate) fn crop_keeping_background(s: &mut Session, p: &Value) -> Result<Valu
 /// and an extension is transparent on every layer (#10867) but the one a synthesising crop fills
 /// (#28487). Returns that layer, if there was a Background.
 fn unlock_background_for_crop(doc: &mut Document) -> Option<LayerId> {
-    let bg = doc.background_mut()?;
-    crate::extra_cmds::unlock_background(bg);
-    Some(bg.id)
+    let id = doc.background().map(|l| l.id)?;
+    crate::extra_cmds::background_to_layer(doc, id);
+    Some(id)
 }
 
 /// Indexed, Bitmap and Multichannel documents always delete what a crop cuts off: the reference application greys
@@ -2459,7 +2460,12 @@ fn duplicate(s: &mut Session, p: &Value) -> Result<Value> {
 /// inside it would conflict when main is merged in.
 fn duplicate_with_source(s: &mut Session, p: &Value) -> Result<Value> {
     let samplers = s.active().map(|d| d.color_samplers.clone()).unwrap_or_default();
+    let slices_locked = s.slices_locked();
     let out = duplicate(s, p)?;
+    // Whether the copy takes over Lock Slices was not measured: it stays locked, as before (#30832).
+    if slices_locked && let Some(copy) = s.active().map(|d| d.doc.id) {
+        s.file_menu.slices_locked.push(copy);
+    }
     if let Some(st) = s.active_mut() {
         st.source_state_id = st.history.row_id(0);
         st.color_samplers = samplers;
