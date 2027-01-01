@@ -7,8 +7,10 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use egui::{Event, Modifiers, PointerButton, Pos2, Rect, Shape, ViewportId, pos2, vec2};
+use egui::accesskit::Role;
+use egui::{Event, Modifiers, PointerButton, Pos2, Rect, Shape, Vec2, ViewportId, pos2, vec2};
 use egui_kittest::Harness;
+use egui_kittest::kittest::{NodeT as _, Queryable as _};
 use serde_json::json;
 
 use crate::PhotocraftApp;
@@ -395,6 +397,10 @@ struct Fallback {
 
 impl Fallback {
     fn new(docking: bool) -> Self {
+        Self::with_large_tabs(docking, true)
+    }
+
+    fn with_large_tabs(docking: bool, large_tabs: bool) -> Self {
         let h = Harness::builder().with_size(vec2(900.0, 700.0)).with_step_dt(1.0 / 60.0).with_max_steps(64).build_eframe(|cc| {
             use craft::window::policy::{CaptionFamily, Captions, Decision, Desktop, DesktopKind, Frame};
             let frame = Frame::Integrated(Captions { family: CaptionFamily::Windows, layout: craft::window::Layout::default() });
@@ -404,6 +410,7 @@ impl Fallback {
             let mut app = PhotocraftApp::with_context(cc.egui_ctx.clone(), photocraft_engine::Session::new(), crate::Services::default());
             crate::panel_docking::probe::only_documents(&mut app);
             app.background_jobs = false;
+            app.run("prefs.set", json!({"path": "workspace.largeTabs", "value": large_tabs})).unwrap();
             for name in ["Floating", "B", "C"] {
                 app.run("file.new", json!({"width": 200, "height": 150, "name": name})).unwrap();
             }
@@ -511,4 +518,73 @@ fn an_inline_floating_window_resizes_from_its_corner_margin() {
     assert_eq!(after.min, before.min, "the opposite corner stays in place");
     assert!(after.width() > before.width() + 30.0, "dragging the right edge grew the window: {before:?} -> {after:?}");
     assert!(after.height() > before.height() + 20.0, "dragging the bottom edge grew the window: {before:?} -> {after:?}");
+}
+
+/// The fallback window's heading rectangle and one frame after the user drags from `from` by `by`.
+fn fallback_drag(large_tabs: bool, from: impl FnOnce(Rect, Rect) -> Pos2, by: Vec2) -> (Rect, Rect) {
+    let mut rig = Fallback::with_large_tabs(true, large_tabs);
+    let window = rig.h.state().ui.document_windows.floating[0].1;
+    let heading = rig.h.query_all_by_role(Role::Heading).next().expect("the fallback tab is a heading").rect();
+    let start = from(window, heading);
+    let end = start + by;
+    rig.press(start, Modifiers::NONE);
+    rig.event(Event::PointerMoved(end));
+    rig.release(end, Modifiers::NONE);
+    rig.steps(3);
+    (window, rig.h.state().ui.document_windows.floating[0].1)
+}
+
+/// #33223: the fallback tab exposes one heading for its document and one named Close action inside the floating
+/// window, for normal and Large Tabs.
+#[test]
+fn a_fallback_tab_exposes_one_heading_and_one_close_action() {
+    let mut heights = Vec::new();
+    for large_tabs in [false, true] {
+        let rig = Fallback::with_large_tabs(true, large_tabs);
+        let window = rig.h.state().ui.document_windows.floating[0].1;
+        let headings: Vec<_> = rig.h.query_all_by_role(Role::Heading).filter(|node| window.contains_rect(node.rect())).collect();
+        assert_eq!(headings.len(), 1, "large_tabs={large_tabs}: the fallback tab shows one heading");
+        let heading = &headings[0];
+        assert!(
+            heading.accesskit_node().label().is_some_and(|label| label.starts_with("Floating @")),
+            "large_tabs={large_tabs}: the heading names the document: {:?}",
+            heading.accesskit_node().label()
+        );
+        heights.push(heading.rect().height());
+        let close: Vec<_> = rig
+            .h
+            .query_all_by_role(Role::Button)
+            .filter(|node| node.accesskit_node().label().as_deref() == Some("Close") && window.contains_rect(node.rect()))
+            .collect();
+        assert_eq!(close.len(), 1, "large_tabs={large_tabs}: the fallback window shows one named Close action");
+        let close = close[0].rect();
+        assert!(close.is_positive(), "large_tabs={large_tabs}: the Close action has a hit target: {close:?}");
+        assert!(window.contains_rect(close), "large_tabs={large_tabs}: the Close action lies on the window: {close:?}");
+    }
+    assert!(heights[1] > heights[0] + 2.0, "Large Tabs raises the fallback title row: {heights:?}");
+}
+
+/// #33223: the resize grips sit on the 6 pt frame around the body, under the tab: the right and top edges and the
+/// top-right corner resize from just below the heading, while a drag on the heading moves the window, for both tab
+/// heights.
+#[test]
+fn a_fallback_window_resizes_below_the_tab_for_normal_and_large_tabs() {
+    for large_tabs in [false, true] {
+        let (before, after) = fallback_drag(large_tabs, |w, _| pos2(w.right() - 3.0, w.center().y), vec2(20.0, 0.0));
+        assert_eq!(after.min, before.min, "large_tabs={large_tabs}: the right edge keeps the start corner");
+        assert!(after.width() > before.width() + 15.0, "large_tabs={large_tabs}: the right edge resizes: {before:?} -> {after:?}");
+
+        let (before, after) = fallback_drag(large_tabs, |w, heading| pos2(w.center().x, heading.bottom() + 3.0), vec2(0.0, 20.0));
+        assert_eq!(after.max, before.max, "large_tabs={large_tabs}: the top edge keeps the bottom");
+        assert!(after.min.y > before.min.y + 15.0, "large_tabs={large_tabs}: the top edge resizes below the tab: {before:?} -> {after:?}");
+
+        let (before, after) = fallback_drag(large_tabs, |w, heading| pos2(w.right() - 3.0, heading.bottom() + 3.0), vec2(20.0, 20.0));
+        assert_eq!(after.max.y, before.max.y, "large_tabs={large_tabs}: the top-right corner keeps the bottom");
+        assert!(after.width() > before.width() + 15.0, "large_tabs={large_tabs}: the corner widens: {before:?} -> {after:?}");
+        assert!(after.min.y > before.min.y + 15.0, "large_tabs={large_tabs}: the corner resizes below the tab: {before:?} -> {after:?}");
+
+        let (before, after) = fallback_drag(large_tabs, |w, heading| pos2(w.center().x, heading.bottom() - 3.0), vec2(20.0, 20.0));
+        assert!((after.size() - before.size()).abs().max_elem() <= 0.5, "large_tabs={large_tabs}: the tab moves the window: {before:?} -> {after:?}");
+        assert!(after.min.x > before.min.x + 15.0 && after.min.y > before.min.y + 15.0, "large_tabs={large_tabs}: it moved: {after:?}");
+    }
 }
